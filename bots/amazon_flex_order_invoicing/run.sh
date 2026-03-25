@@ -18,6 +18,13 @@ mkdir -p "$BASE_DIR/data"
 mkdir -p "$BASE_DIR/session_data"
 
 # -------------------------------------------------
+# Cleanup old files (>10 days) from logs/downloads
+# -------------------------------------------------
+if [ -f "$BASE_DIR/cleanup.sh" ]; then
+  bash "$BASE_DIR/cleanup.sh" || true
+fi
+
+# -------------------------------------------------
 # Prevent overlapping runs
 # -------------------------------------------------
 if [ -f "$LOCK_FILE" ]; then

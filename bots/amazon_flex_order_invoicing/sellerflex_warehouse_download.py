@@ -23,6 +23,8 @@ from pathlib import Path
 import pandas as pd
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
+from enrich_sellerflex import filter_csv_exsd_today
+
 # Warehouse mapping: display code -> facility code (script uses keys for dropdown and filenames)
 WAREHOUSE_MAP = {
     "HNAP": "UP20FA",
@@ -50,6 +52,52 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger(__name__)
+
+
+def _date_display_variants(dt: datetime) -> list[str]:
+    """Seller Flex table text may use zero-padded or unpadded day (e.g. 06 vs 6)."""
+    padded = dt.strftime("%d %b %Y")
+    unpadded = f"{dt.day} {dt.strftime('%b')} {dt.year}"
+    return list(dict.fromkeys([padded, unpadded]))
+
+
+def _row_matches_customer_order_report(row_text: str, start_dt: datetime, end_dt: datetime) -> bool:
+    if "Customer Order" not in row_text:
+        return False
+    norm = " ".join(row_text.split())
+    start_ok = any(s in norm for s in _date_display_variants(start_dt))
+    end_ok = any(e in norm for e in _date_display_variants(end_dt))
+    return start_ok and end_ok
+
+
+def _find_customer_order_download_link(page, start_dt: datetime, end_dt: datetime):
+    """
+    Walk each [data-testid=download-link], resolve the table row via ancestor tr,
+    and return the link when the row matches Customer Order + date range.
+    """
+    links = page.locator('[data-testid="download-link"]')
+    n = links.count()
+    for i in range(n):
+        link = links.nth(i)
+        try:
+            row = link.locator("xpath=ancestor::tr[1]")
+            if row.count() == 0:
+                row = link.locator("xpath=ancestor::*[@role='row'][1]")
+            if row.count() == 0:
+                continue
+            row_text = row.first.inner_text()
+        except Exception:
+            continue
+        if not _row_matches_customer_order_report(row_text, start_dt, end_dt):
+            continue
+        if "In Progress" in row_text or "Generating" in row_text:
+            continue
+        try:
+            if link.is_visible():
+                return link
+        except Exception:
+            continue
+    return None
 
 
 def ensure_downloads_dir():
@@ -84,8 +132,6 @@ def download_sellerflex_orders(page, warehouse_code: str) -> str | None:
     start_date = today - timedelta(days=30)
     start_str = start_date.strftime("%m/%d/%Y")
     end_str = today.strftime("%m/%d/%Y")
-    start_table = start_date.strftime("%d %b %Y")
-    end_table = today.strftime("%d %b %Y")
 
     logger.info("[%s] STEP: Select warehouse", warehouse_code)
     try:
@@ -174,7 +220,12 @@ def download_sellerflex_orders(page, warehouse_code: str) -> str | None:
 
     logger.info("[%s] STEP: Wait for downloads table and locate report row", warehouse_code)
     try:
-        page.wait_for_selector("table tbody tr", state="visible", timeout=30000)
+        # Table may be classic <table> or cells with data-testid downloads-table-cell-*
+        page.wait_for_selector(
+            "table tbody tr, [data-testid^='downloads-table-cell'], [data-testid='download-link']",
+            state="visible",
+            timeout=45000,
+        )
     except PlaywrightTimeoutError:
         logger.error("[%s] Downloads table did not appear", warehouse_code)
         return None
@@ -184,30 +235,57 @@ def download_sellerflex_orders(page, warehouse_code: str) -> str | None:
 
     while (time.time() - start) < MAX_WAIT_SEC:
         try:
-            rows = page.locator("table tbody tr").all()
+            # Prefer rows that contain a download control (matches current Seller Flex markup)
+            row_locators = [
+                page.locator("table tbody tr"),
+                page.locator('[role="row"]'),
+            ]
+            rows = []
+            for loc in row_locators:
+                try:
+                    n = loc.count()
+                    if n > 0:
+                        rows = [loc.nth(i) for i in range(n)]
+                        break
+                except Exception:
+                    continue
 
             for row in rows:
-                row_text = row.inner_text()
+                try:
+                    row_text = row.inner_text()
+                except Exception:
+                    continue
 
-                if (
-                    "Customer Order" in row_text
-                    and start_table in row_text
-                    and end_table in row_text
-                ):
-                    if "Download" in row_text:
-                        download_btn = row.locator('a:has-text("Download")').first
-                        if download_btn.is_visible():
-                            logger.info("[%s] Download link found", warehouse_code)
-                            break
+                if not _row_matches_customer_order_report(row_text, start_date, today):
+                    continue
 
-                    if "In Progress" in row_text or "Generating" in row_text:
-                        logger.info("[%s] Report still generating", warehouse_code)
+                if "In Progress" in row_text or "Generating" in row_text:
+                    logger.info("[%s] Report still generating", warehouse_code)
+                    continue
+
+                prim = row.locator('[data-testid="download-link"]')
+                if prim.count() > 0:
+                    candidate = prim.first
+                else:
+                    candidate = row.locator('a:has-text("Download")').first
+                try:
+                    if candidate.is_visible():
+                        download_btn = candidate
+                        logger.info("[%s] Download link found", warehouse_code)
+                        break
+                except Exception:
+                    continue
+
+            if not download_btn:
+                download_btn = _find_customer_order_download_link(page, start_date, today)
+                if download_btn:
+                    logger.info("[%s] Download link found (via download-link scan)", warehouse_code)
 
             if download_btn:
                 break
 
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("[%s] Scan downloads table: %s", warehouse_code, e)
 
         elapsed = int(time.time() - start)
         logger.info("[%s] Waiting for report... (%ss)", warehouse_code, elapsed)
@@ -495,6 +573,7 @@ def run_sellerflex(
                     "Seller Central report not found; run with --central-file PATH or place allorders_*.csv in ./downloads/"
                 )
         apply_msku_mapping(output_file)
+        filter_csv_exsd_today(output_file)
 
     all_ok = success == len(results)
     return (all_ok, output_file if success > 0 else None)

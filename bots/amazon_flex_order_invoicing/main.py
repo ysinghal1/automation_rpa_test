@@ -81,7 +81,7 @@ def main():
 
     from amazon_report_download import run as run_central, DEFAULT_EMAIL, DEFAULT_PASSWORD
     from sellerflex_warehouse_download import run_sellerflex, apply_msku_mapping, WAREHOUSE_MAP, DOWNLOAD_DIR
-    from enrich_sellerflex import run as run_enrich
+    from enrich_sellerflex import filter_csv_exsd_today, run as run_enrich
 
     email = args.email or DEFAULT_EMAIL
     password = args.password or DEFAULT_PASSWORD
@@ -157,6 +157,8 @@ def main():
 
     # Apply MSKU mapping to final dataset (after merge and optional enrich)
     apply_msku_mapping(flex_path)
+    # Final file: only rows whose ExSD calendar date is today (local machine date)
+    filter_csv_exsd_today(flex_path)
 
     logger.info("========================================")
     logger.info("Pipeline finished.")

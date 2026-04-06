@@ -5,10 +5,12 @@ Step 20 — Enrich Seller Flex dataset with Seller Central data (Pincode).
 Loads Seller Flex merged CSV and Seller Central All Orders CSV, joins on order ID,
 adds Pincode column from ship-postal-code, then outputs with exact column order.
 
-Used as the 3rd step in the main pipeline (main.py).
+Used as the 3rd step in the main pipeline (main.py). After MSKU mapping, main.py keeps
+only rows whose ExSD date is today (local date); see filter_csv_exsd_today.
 """
 
 import logging
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -44,6 +46,64 @@ FINAL_COLUMNS = [
     "WarehouseCode",
     "Pincode",
 ]
+
+
+def filter_dataframe_exsd_today(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Keep rows whose ExSD calendar date is today (local machine date).
+
+    Time of day is ignored (e.g. ``06-Apr-2026 02:00 PM`` matches if today is 6 Apr 2026).
+    Rows with missing or unparseable ExSD are dropped.
+    """
+    if "ExSD" not in df.columns:
+        logger.warning("ExSD column missing; skipping ExSD=today filter")
+        return df
+    # Mixed formats: date-only, or datetime strings like "06-Apr-2026 02:00 PM"
+    parsed = pd.to_datetime(df["ExSD"], errors="coerce", format="mixed", dayfirst=True)
+    today = date.today()
+    mask = parsed.dt.date == today
+    n_before = len(df)
+    unparseable = int(parsed.isna().sum())
+    if unparseable:
+        logger.warning(
+            "ExSD filter: %d row(s) had missing/unparseable ExSD (excluded from output)",
+            unparseable,
+        )
+    out = df.loc[mask].copy()
+    logger.info(
+        "ExSD filter: kept %d of %d rows (ExSD date == %s; time ignored)",
+        len(out),
+        n_before,
+        today.isoformat(),
+    )
+    return out
+
+
+def filter_csv_exsd_today(path: str | Path) -> bool:
+    """Read CSV, keep only rows with ExSD date == today, write back. Returns True on success."""
+    path = Path(path)
+    if not path.exists():
+        logger.error("ExSD filter: file not found: %s", path)
+        return False
+    try:
+        df = pd.read_csv(path, low_memory=False)
+    except Exception as e:
+        logger.exception("ExSD filter: failed to load %s: %s", path, e)
+        return False
+    out = filter_dataframe_exsd_today(df)
+    try:
+        out.to_csv(
+            path,
+            index=False,
+            encoding="utf-8",
+            na_rep="",
+            date_format="%Y-%m-%d",
+        )
+    except Exception as e:
+        logger.exception("ExSD filter: failed to save %s: %s", path, e)
+        return False
+    logger.info("ExSD filter: saved %s", path.resolve())
+    return True
 
 
 def run(sellerflex_path: str | Path, central_path: str | Path) -> bool:
@@ -134,4 +194,6 @@ if __name__ == "__main__":
     parser.add_argument("central_csv", type=Path, help="Path to Seller Central allorders_*.csv")
     args = parser.parse_args()
     ok = run(args.sellerflex_csv, args.central_csv)
+    if ok:
+        filter_csv_exsd_today(args.sellerflex_csv)
     exit(0 if ok else 1)

@@ -1,10 +1,15 @@
 import os
 import sys
 import shutil
+import smtplib
 import configparser
 import pandas as pd
 from typing import List
 from datetime import datetime
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from email.mime.base import MIMEBase
+from email import encoders
 
 from logger import setup_logger
 from pdf_extractor import extract_data
@@ -81,6 +86,66 @@ def cleanup_input(input_dir: str) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+
+def mail_erp_error(config: configparser.ConfigParser, excel_path: str) -> None:
+    """
+    Send the ERP error workbook as an email attachment.
+    Only runs if [email] enabled = yes in config.ini.
+    """
+
+    if not config.getboolean("email", "enabled", fallback=False):
+        logger.warning("Email not configured — ERP error Excel NOT mailed. Check output manually.")
+        return
+
+    try:
+        smtp_server = config.get("email", "smtp_server")
+        smtp_port   = config.getint("email", "smtp_port")
+        sender      = config.get("email", "sender")
+        password    = config.get("email", "password")
+        recipients  = [r.strip() for r in config.get("email", "recipients").split(",")]
+
+        now     = datetime.now().strftime("%Y-%m-%d %H:%M")
+        subject = f"[PO Pipeline] ERP Upload Errors — {now}"
+        body    = (
+            f"The ERP session completed at {now} but the output workbook contains error rows.\n\n"
+            f"The error report is attached. Please review and take action.\n\n"
+            f"Server: {os.environ.get('COMPUTERNAME', 'unknown')}"
+        )
+
+        msg            = MIMEMultipart()
+        msg["From"]    = sender
+        msg["To"]      = ", ".join(recipients)
+        msg["Subject"] = subject
+        msg.attach(MIMEText(body, "plain"))
+
+        with open(excel_path, "rb") as f:
+            part = MIMEBase("application", "octet-stream")
+            part.set_payload(f.read())
+        encoders.encode_base64(part)
+        part.add_header(
+            "Content-Disposition",
+            f"attachment; filename={os.path.basename(excel_path)}",
+        )
+        msg.attach(part)
+
+        # ADDED
+        use_auth = config.getboolean("email", "use_auth", fallback=True)
+
+        with smtplib.SMTP(smtp_server, smtp_port, timeout=15) as server:
+            server.ehlo()
+            server.starttls()
+
+            if use_auth:
+                server.login(sender, password)
+
+            server.sendmail(sender, recipients, msg.as_string())
+
+        logger.info(f"ERP error report mailed to: {', '.join(recipients)}")
+
+    except Exception as e:
+        logger.error(f"Failed to mail ERP error report: {e}", exc_info=True)
+
+
 def run() -> None:
     
     start_time = datetime.now()
@@ -143,14 +208,14 @@ def run() -> None:
         try:
             # Stage 1: Extract data using pdf_extractor
             dc_code, po_num, extracted_table, handler = extract_data(pdf_path)
-
-            if handler is None:
-                logger.warning(f"Skipping {pdf_file}: could not match to any known company")
-                stats["skipped"] += 1
-                continue
             
             if not dc_code or not po_num or extracted_table.empty:
                 logger.warning(f"Skipping {pdf_file}: could not extract DC code or table or po_num")
+                stats["skipped"] += 1
+                continue
+
+            if handler is None:
+                logger.warning(f"Skipping {pdf_file}: could not match to any known company")
                 stats["skipped"] += 1
                 continue
             
@@ -187,35 +252,43 @@ def run() -> None:
     final_df.to_csv(output_csv, index=False)
     logger.info(f"Output CSV saved: {output_csv} ({len(final_df)} total rows)")
 
-    if upload_in_erp and upload_to_erp(bw_exe, bwc_file, session, output_csv, excel_output_path):
-        stats["success"] = len(all_results)
-        logger.info("All data uploaded to ERP Session successfully.")
+    if upload_in_erp:
+        erp_ok, error_excel = upload_to_erp(bw_exe, bwc_file, session, output_csv, excel_output_path)
 
-        # ── Step 4: Cleanup local input folder ───────────────────────────────
-        if config.getboolean("pipeline", "delete_local_input_after_processing"):
-            cleanup_input(input_dir)
-            logger.info("Local input folder cleared")
-        
-        # ── Step 5: Optionally delete from shared drive ─────────────────────
-        delete_from_drive = config.getboolean('pipeline', 'delete_from_shared_drive_after_copy')
+        if erp_ok:
+            stats["success"] = len(all_results)
+            logger.info("ERP session completed.")
 
-        if delete_from_drive:
-            for item in all_results:
-                pdf_file = item['filename']
-                drive_file_path = os.path.join(shared_drive_path, pdf_file)
-                if os.path.exists(drive_file_path):
-                    try:
-                        os.remove(drive_file_path)
-                        logger.info(f"Deleted from shared drive: {pdf_file}")
-                    except Exception as e:
-                        logger.error(f"Failed to delete from shared drive: {pdf_file} — {e}")
+            # ── Mail error report if ERP flagged row-level errors ─────────────
+            if error_excel:
+                logger.warning("ERP reported row-level errors — mailing error report.")
+                mail_erp_error(config, error_excel)
+            else:
+                logger.info("All rows accepted by ERP — no errors.")
+
+            # ── Step 4: Cleanup local input folder ───────────────────────────
+            if config.getboolean("pipeline", "delete_local_input_after_processing"):
+                cleanup_input(input_dir)
+                logger.info("Local input folder cleared")
+
+            # ── Step 5: Optionally delete from shared drive ──────────────────
+            if config.getboolean("pipeline", "delete_from_shared_drive_after_copy"):
+                for item in all_results:
+                    pdf_file = item["filename"]
+                    drive_file_path = os.path.join(shared_drive_path, pdf_file)
+                    if os.path.exists(drive_file_path):
+                        try:
+                            os.remove(drive_file_path)
+                            logger.info(f"Deleted from shared drive: {pdf_file}")
+                        except Exception as e:
+                            logger.error(f"Failed to delete from shared drive: {pdf_file} — {e}")
+
+        else:
+            logger.error("ERP upload failed — no rows were committed.")
+            stats["failed"] += len(all_results)
 
     else:
-        if not upload_in_erp:
-            logger.info("Skipping ERP upload as per configuration.")
-        else:
-            logger.error("DB upload failed for all data.")
-            stats["failed"] += len(all_results)
+        logger.info("Skipping ERP upload as per configuration.")
 
     # ── Summary ──────────────────────────────────────────────────────────────
     logger.info("=" * 60)

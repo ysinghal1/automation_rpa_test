@@ -23,8 +23,6 @@ po_venv/
 
 # ── Data & PDFs ───────────────────────────────────
 data/input/
-data/*.xlsx
-data/*.xls
 
 # ── Outputs ───────────────────────────────────────
 output/

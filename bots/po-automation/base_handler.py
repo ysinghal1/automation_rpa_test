@@ -64,9 +64,10 @@ class BaseHandler(ABC):
 
 
 
-    # ── Main extraction — shared by all vendors, no need to override ─────────
+    # ── Main extraction — must be implemented per vendor ───────────────────
     @abstractmethod
     def extract_table(self, pdf_path: str, full_text: str) -> pd.DataFrame:
+        """Parse the PDF and return a DataFrame with columns [Article Code, Qty, Price]."""
         ...
 
     # ── Preprocessing — shared by all vendors ────────────────────────────────

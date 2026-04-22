@@ -7,27 +7,34 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def upload_to_erp(bw_exe: str, bwc_file: str, session: str, csv_path: str, excel_output_path: str) -> bool:
+
+ERP_POST_RUN_DELAY = 15
+
+
+def upload_to_erp(bw_exe: str, bwc_file: str, session: str, csv_path: str, excel_output_path: str) -> tuple:
     """
-    Runs the Infor BW ERP session via subprocess.
+    Run the Infor BW ERP session via subprocess.
  
-    Equivalent to running:
-        bw.exe "Test.bwc" -- tdkro8250m001 "output.csv"
+    The session only writes an Excel file when there are upload errors,
+    so the existence of that file is the error signal.
  
-    Returns True on success, False on failure.
+    Returns:
+        (True,  None)              - clean success, no errors
+        (True,  excel_output_path) - session ran but produced an error report -> caller should mail it
+        (False, None)              - hard failure (missing files, timeout, crash)
     """
 
     if not all(os.path.exists(f) for f in [bw_exe, bwc_file, csv_path]):
         logger.error("Required files (BW EXE, BWC, or CSV) are missing.")
-        return False
+        return False, None
 
     if os.path.exists(excel_output_path):
         try:
             os.remove(excel_output_path)
-            logger.info(f"Deleted old report: {excel_output_path}")
+            logger.info(f"Deleted leftover report from previous run: {excel_output_path}")
         except Exception as e:
-            logger.error(f"Could not delete old file (is it open in Excel?): {e}")
-            return False
+            logger.error(f"Could not delete old Excel (is it open?): {e}")
+            return False, None
 
     command = [
         bw_exe, 
@@ -43,30 +50,31 @@ def upload_to_erp(bw_exe: str, bwc_file: str, session: str, csv_path: str, excel
     logger.debug(f"Command: {' '.join(command)}")
 
     try:
-        result = subprocess.run(
+        subprocess.run(
             command,
             check=True,
             timeout=150
         )
 
-        time.sleep(5) 
+        logger.info(f"ERP session exited — waiting {ERP_POST_RUN_DELAY}s for file system to settle...")
+        time.sleep(ERP_POST_RUN_DELAY) 
 
         if os.path.exists(excel_output_path):
-            logger.info("Success: Excel report generated.")
-            return True
-        else:
-            logger.error("ERP finished but Excel file was not found.")
-            return False
+            logger.warning("ERP session produced an error report.")
+            return True, excel_output_path   # caller must mail this
+        
+        logger.info("ERP session completed — no error report generated, all rows accepted.")
+        return True, None
  
     except subprocess.TimeoutExpired:
-        logger.error("ERP Session timed out after 5 minutes.")
-        return False
+        logger.error("ERP session timed out after 150s.")
+        return False, None
     except subprocess.CalledProcessError as e:
         logger.error(f"ERP failed with exit code {e.returncode}")
-        return False
+        return False, None
     except Exception as e:
         logger.error(f"Unexpected error: {e}", exc_info=True)
-        return False
+        return False, None
     
 
 
